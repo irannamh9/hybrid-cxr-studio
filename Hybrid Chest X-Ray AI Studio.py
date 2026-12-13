@@ -24,7 +24,8 @@ Pleural Effusion, and multi-label thoracic abnormality detection & grounding:
       vs Balanced Diagnostic), ECE/Brier analysis, and subgroup confounder
       stratification (PA/AP, Tube-Free vs Devices, Sex, Age).
     - Clinical Workbench: Real DICOM (MONOCHROME1/VOILUT) & PNG/JPG inference
-      with calibrated scores, FCOS bounding boxes, and spatial heatmap overlay.
+      with calibrated scores, FCOS bounding boxes, Grad-CAM + FPN spatial
+      heatmaps, and automated diagnostic classification & clinical suggestions.
 
 Run with:
     streamlit run hybrid_cxr_studio.py
@@ -33,13 +34,13 @@ Run with:
 import io
 import json
 import math
-import os
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
+from matplotlib import cm, colors as mpl_colors
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
@@ -88,14 +89,13 @@ except ImportError:
 
 try:
     import plotly.graph_objects as go
-    import plotly.express as px
     HAS_PLOTLY = True
 except ImportError:
     HAS_PLOTLY = False
 
 
 # ---------------------------------------------------------------------------
-# 2. Clinical Ontology, Constants & Pure-PyTorch Math Fallbacks
+# 2. Clinical Ontology, Diagnostic Knowledge Base & Math Fallbacks
 # ---------------------------------------------------------------------------
 CLASSES: List[str] = [
     "Lung Opacity",        # 0 (Parent node in airspace hierarchy)
@@ -115,7 +115,82 @@ NUM_CLASSES = len(CLASSES)
 PARENT_OPACITY_IDX = 0
 CHILD_OPACITY_INDICES = (1, 2, 3)
 
-# Recommended uncertainty mapping policy for CheXpert Plus & MIMIC-CXR (-1 labels)
+# Clinical decision-support mapping for automated diagnosis suggestions
+CLINICAL_KNOWLEDGE: Dict[str, Dict[str, str]] = {
+    "Lung Opacity": {
+        "category": "Airspace Disease (Parent)",
+        "acuity": "Priority",
+        "differential": "Infectious pneumonia, aspiration, pulmonary hemorrhage, focal edema, or atelectasis.",
+        "workup": "Correlate with fever, respiratory symptoms, and inflammatory markers (WBC/CRP); compare against prior chest radiographs.",
+    },
+    "Pneumonia": {
+        "category": "Acute Infectious Airspace Disease",
+        "acuity": "Urgent",
+        "differential": "Community-acquired or hospital-acquired bacterial/viral pneumonia, aspiration pneumonitis, organizing pneumonia.",
+        "workup": "Correlate with fever, cough, SpO2, WBC/CRP, and microbiology; initiate guideline-directed evaluation and consider 6-8 week follow-up CXR to verify resolution.",
+    },
+    "Consolidation": {
+        "category": "Dense Airspace Filling",
+        "acuity": "Urgent",
+        "differential": "Lobar pneumonia, pulmonary infarction, alveolar hemorrhage, or bronchoalveolar neoplasm.",
+        "workup": "Assess for air bronchograms and infectious symptoms; evaluate need for chest CT if persistent or atypical.",
+    },
+    "Infiltration": {
+        "category": "Patchy Parenchymal Opacity",
+        "acuity": "Priority",
+        "differential": "Atypical/viral pneumonia, early infectious infiltrate, hypersensitivity pneumonitis, or mild congestion.",
+        "workup": "Correlate clinically with viral/atypical respiratory panel and oxygenation status.",
+    },
+    "Pleural Effusion": {
+        "category": "Pleural Space Fluid",
+        "acuity": "Urgent",
+        "differential": "Transudative (heart failure, hypoalbuminemia) vs exudative (parapneumonic effusion, empyema, malignancy, PE).",
+        "workup": "Inspect costophrenic angle blunting and meniscus sign; consider bedside thoracic ultrasound or lateral decubitus CXR to quantify volume and assess for thoracentesis.",
+    },
+    "Pneumothorax": {
+        "category": "Critical Pleural Air — STAT",
+        "acuity": "STAT",
+        "differential": "Spontaneous, traumatic, or iatrogenic pneumothorax; rule out tension physiology immediately.",
+        "workup": "IMMEDIATE clinical assessment of hemodynamics, SpO2, tracheal deviation, and breath sounds; evaluate urgent needle decompression or chest tube placement.",
+    },
+    "Pleural Thickening": {
+        "category": "Chronic Pleural Finding",
+        "acuity": "Routine",
+        "differential": "Prior empyema/pleuritis, asbestos-related pleural plaque, apical cap, or early pleural neoplasm.",
+        "workup": "Compare with historical radiographs to confirm chronicity; consider chest CT if nodular or progressive.",
+    },
+    "Pulmonary Edema": {
+        "category": "Cardiopulmonary Congestion",
+        "acuity": "Urgent",
+        "differential": "Cardiogenic pulmonary edema (acute decompensated heart failure) vs non-cardiogenic ARDS / fluid overload.",
+        "workup": "Assess Kerley B lines, perihilar bat-wing haziness, and vascular redistribution; correlate with BNP, fluid balance, and echocardiography.",
+    },
+    "Atelectasis": {
+        "category": "Parenchymal Volume Loss",
+        "acuity": "Priority",
+        "differential": "Subsegmental/linear post-operative collapse, mucus plugging, or compressive collapse from effusion/mass.",
+        "workup": "Evaluate inspiratory effort, incentive spirometry / airway clearance, and exclude proximal obstructing lesion if lobar.",
+    },
+    "Cardiomegaly": {
+        "category": "Cardiac Silhouette Enlargement",
+        "acuity": "Priority",
+        "differential": "Left ventricular hypertrophy/dilated cardiomyopathy, valvular disease, pericardial effusion, or AP projection magnification.",
+        "workup": "Confirm PA vs AP projection (cardiothoracic ratio > 0.50 on PA); correlate with ECG and transthoracic echocardiography.",
+    },
+    "Nodule/Mass": {
+        "category": "Focal Pulmonary Lesion",
+        "acuity": "Priority",
+        "differential": "Primary lung neoplasm, solitary metastasis, granuloma, hamartoma, or round pneumonia.",
+        "workup": "Compare with prior films for interval growth; consider dedicated contrast/non-contrast chest CT per Fleischner Society guidelines.",
+    },
+    "Pulmonary Fibrosis": {
+        "category": "Interstitial Lung Disease",
+        "acuity": "Routine",
+        "differential": "Idiopathic pulmonary fibrosis (UIP), connective-tissue ILD, chronic hypersensitivity pneumonitis, or post-radiation scarring.",
+        "workup": "Correlate with pulmonary function tests (DLCO) and consider High-Resolution Chest CT (HRCT).",
+    },
+}
+
 DEFAULT_UNCERTAINTY_POLICY: Dict[str, str] = {
     "Lung Opacity": "U-Ones",
     "Pneumonia": "U-Ignore",
@@ -131,11 +206,9 @@ DEFAULT_UNCERTAINTY_POLICY: Dict[str, str] = {
     "Pulmonary Fibrosis": "U-Zeros",
 }
 
-# Dataset-specific annotation masks (1.0 = explicitly labeled, 0.0 = unannotated)
 DATASET_LABEL_MASKS: Dict[str, List[float]] = {
     "vindr": [1.0] * NUM_CLASSES,
     "padchest_gr": [1.0] * NUM_CLASSES,
-    # RSNA only annotates Lung Opacity / Pneumonia-related opacity
     "rsna": [1.0, 1.0] + [0.0] * (NUM_CLASSES - 2),
 }
 
@@ -215,7 +288,6 @@ def safe_batched_nms(
     if not keep_all:
         return torch.empty((0,), dtype=torch.long, device=boxes.device)
     keep_tensor = torch.stack(keep_all)
-    # Sort final kept indices by descending score
     return keep_tensor[torch.argsort(scores[keep_tensor], descending=True)]
 
 
@@ -227,7 +299,6 @@ def safe_roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
         return float("nan")
     if HAS_SKLEARN:
         return float(roc_auc_score(y_true, y_score))
-    # Pure NumPy trapezoidal AUROC
     order = np.argsort(-y_score)
     y_sorted = y_true[order]
     pos = np.sum(y_sorted == 1)
@@ -278,7 +349,6 @@ def letterbox_pad_and_resize(
     """
     Aspect-ratio-preserving square letterbox padding + resize so cardiothoracic
     ratio and costophrenic angles are never geometrically distorted.
-    Returns resized float32 array in [0, 1], adjusted normalized boxes, and pad metadata.
     """
     h, w = img_gray.shape[:2]
     max_side = max(h, w)
@@ -378,7 +448,6 @@ def preprocess_uploaded_study(
             "OriginalSize": f"{pil_raw.width}x{pil_raw.height}",
         })
 
-    # Clip extreme intensity outliers (e.g., burned-in lead L/R markers)
     if clip_percentile > 0.0:
         lo = float(np.percentile(arr, clip_percentile))
         hi = float(np.percentile(arr, 100.0 - clip_percentile))
@@ -402,46 +471,38 @@ def generate_synthetic_cxr_phantom(
 ) -> Tuple[np.ndarray, np.ndarray, List[List[float]], List[int]]:
     """
     Synthesizes an anatomically structured chest X-ray phantom with known
-    pathology masks and exact normalized bounding boxes so every stage of the
-    pipeline can be tested, trained, and inspected interactively out-of-the-box.
-
-    Returns:
-      - img: float32 [img_size, img_size] in [0, 1]
-      - labels: float32 [NUM_CLASSES] binary multi-label vector
-      - boxes: list of [x1, y1, x2, y2] in [0, 1]
-      - box_labels: list of int class indices
+    pathology masks and exact normalized bounding boxes.
     """
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:img_size, 0:img_size].astype(np.float32) / float(img_size)
 
-    # Background thoracic soft tissue density
     img = np.full((img_size, img_size), 0.16, dtype=np.float32)
     torso = (((xx - 0.50) / 0.42) ** 2 + ((yy - 0.54) / 0.46) ** 2) <= 1.0
     img[torso] = 0.56 + 0.06 * (1.0 - np.abs(xx[torso] - 0.50))
 
-    # Aerated dark right (viewer's left) and left (viewer's right) lung fields
+    # Viewer's left = patient's Right lung; Viewer's right = patient's Left lung
     r_lung = (((xx - 0.31) / 0.16) ** 2 + ((yy - 0.47) / 0.30) ** 2) <= 1.0
     l_lung = (((xx - 0.69) / 0.16) ** 2 + ((yy - 0.47) / 0.30) ** 2) <= 1.0
     lungs = r_lung | l_lung
     img[lungs] = 0.15 + 0.05 * yy[lungs]
 
-    # Subtle rib arcs across the thoracic cage
     rib_wave = 0.045 * np.sin(2.0 * np.pi * (yy * 9.5 + 0.35 * ((xx - 0.5) ** 2)))
     img[lungs] += rib_wave[lungs]
 
-    # Spine and mediastinum
     spine = np.abs(xx - 0.50) < 0.065
     img[spine & (yy > 0.12) & (yy < 0.88)] = 0.72
 
-    # Cardiac silhouette (slightly wider on portable AP projection or Cardiomegaly)
     heart_rx = 0.135 if view_position == "AP" else 0.115
     if "Cardiomegaly" in pathologies:
         heart_rx = 0.185
     heart = (((xx - 0.56) / heart_rx) ** 2 + ((yy - 0.61) / 0.16) ** 2) <= 1.0
     img[heart] = np.maximum(img[heart], 0.74)
 
-    # Diaphragm domes
-    diaphragm = yy > (0.75 - 0.04 * np.cos((xx - 0.31) * 9.0) * (xx < 0.5) - 0.04 * np.cos((xx - 0.69) * 9.0) * (xx >= 0.5))
+    diaphragm = yy > (
+        0.75
+        - 0.04 * np.cos((xx - 0.31) * 9.0) * (xx < 0.5)
+        - 0.04 * np.cos((xx - 0.69) * 9.0) * (xx >= 0.5)
+    )
     img[diaphragm & torso] = np.maximum(img[diaphragm & torso], 0.76)
 
     labels = np.zeros(NUM_CLASSES, dtype=np.float32)
@@ -459,7 +520,6 @@ def generate_synthetic_cxr_phantom(
         box_labels.append(cls_idx)
         labels[cls_idx] = 1.0
 
-    # Inject anatomically plausible findings
     if "Pneumonia" in pathologies:
         side = float(rng.choice([0.30, 0.70]))
         cy = float(rng.uniform(0.50, 0.64))
@@ -483,7 +543,6 @@ def generate_synthetic_cxr_phantom(
         add_gaussian_opacity(side, 0.52, 0.08, 0.08, 0.36, PARENT_OPACITY_IDX)
 
     if "Pleural Effusion" in pathologies:
-        # Bright fluid meniscus blunting costophrenic angle
         side = float(rng.choice([0.23, 0.77]))
         meniscus = (((xx - side) / 0.11) ** 2 + ((yy - 0.73) / 0.09) ** 2) <= 1.0
         img[meniscus] = np.maximum(img[meniscus], 0.79)
@@ -498,7 +557,6 @@ def generate_synthetic_cxr_phantom(
         box_labels.append(idx)
 
     if "Pneumothorax" in pathologies:
-        # Hyperlucent dark peripheral apex + faint visceral pleural line
         side = 0.78
         ptx_zone = (((xx - side) / 0.07) ** 2 + ((yy - 0.28) / 0.11) ** 2) <= 1.0
         img[ptx_zone] = 0.05
@@ -508,7 +566,6 @@ def generate_synthetic_cxr_phantom(
         box_labels.append(idx)
 
     if "Pulmonary Edema" in pathologies:
-        # Bilateral perihilar bat-wing vascular haziness
         idx = CLASSES.index("Pulmonary Edema")
         add_gaussian_opacity(0.39, 0.50, 0.075, 0.11, 0.30, idx)
         add_gaussian_opacity(0.61, 0.50, 0.075, 0.11, 0.30, idx)
@@ -541,7 +598,6 @@ def generate_synthetic_cxr_phantom(
         boxes.append([0.19, 0.56, 0.43, 0.74])
         box_labels.append(idx)
 
-    # Portable AP radiographs typically have slightly lower contrast + higher noise
     noise_std = 0.028 if view_position == "AP" else 0.016
     img = np.clip(img + rng.normal(0.0, noise_std, size=img.shape).astype(np.float32), 0.0, 1.0)
 
@@ -574,10 +630,7 @@ class PureConvNeXtBlock(nn.Module):
 
 
 class PureConvNeXtBackbone(nn.Module):
-    """
-    Multi-scale hierarchical ConvNeXt backbone producing [C3, C4, C5] at
-    strides [8, 16, 32] with exact interface compatibility to timm features_only.
-    """
+    """Multi-scale hierarchical ConvNeXt producing [C3, C4, C5] at strides [8, 16, 32]."""
 
     def __init__(self, dims: Tuple[int, int, int, int] = (48, 96, 192, 384)):
         super().__init__()
@@ -613,10 +666,7 @@ class PureConvNeXtBackbone(nn.Module):
 
 
 def build_backbone(backbone_choice: str, pretrained: bool = False) -> Tuple[nn.Module, List[int], str]:
-    """
-    Instantiates the selected multi-scale vision encoder. Falls back gracefully
-    to PureConvNeXtBackbone if timm is absent or pretrained download fails.
-    """
+    """Instantiates multi-scale encoder with clean fallback."""
     if backbone_choice == "pure_convnext_fast":
         enc = PureConvNeXtBackbone(dims=(48, 96, 192, 384))
         return enc, enc.feature_channels, "Pure-PyTorch ConvNeXt-Fast (Strides 8/16/32)"
@@ -651,10 +701,8 @@ def build_backbone(backbone_choice: str, pretrained: bool = False) -> Tuple[nn.M
 
 class Stage1PretrainModel(nn.Module):
     """
-    Stage 1 representation pretraining model for CheXpert Plus + MIMIC-CXR.
-    Uses FiLM ViewPosition (PA/AP) conditioning on pooled features during
-    pretraining so portable ICU projection shortcuts are absorbed by the
-    auxiliary embedding rather than entangled inside the ConvNeXt encoder.
+    Stage 1 representation pretraining model with FiLM ViewPosition (PA/AP)
+    auxiliary conditioning (dropped before Stage 2).
     """
 
     def __init__(
@@ -697,7 +745,7 @@ class Stage1PretrainModel(nn.Module):
 
 
 class FPNNeck(nn.Module):
-    """Top-down Feature Pyramid Network fusing C3, C4, C5 into 256-ch maps."""
+    """Top-down Feature Pyramid Network fusing C3, C4, C5."""
 
     def __init__(self, in_channels: List[int], out_channels: int = 256):
         super().__init__()
@@ -791,7 +839,6 @@ class HybridCXRModel(nn.Module):
         ], dim=1)
         global_logits = self.global_head(pooled)
 
-        # Multiple-instance spatial max pooling across FPN pyramid levels
         spatial_max_per_level = torch.stack([lvl.amax(dim=(2, 3)) for lvl in cls_outs], dim=-1)
         spatial_global_logit = spatial_max_per_level.amax(dim=-1)
         fused_global_logits = global_logits + self.spatial_bridge_weight * spatial_global_logit
@@ -801,12 +848,314 @@ class HybridCXRModel(nn.Module):
             "cls_outs": cls_outs,
             "reg_outs": reg_outs,
             "ctr_outs": ctr_outs,
-            "spatial_map": torch.sigmoid(cls_outs[0]),  # High-res P3 spatial map [B, C, H/8, W/8]
+            "feat_c4": c4,
+            "feat_c5": c5,
+            "fpn_p3": fpn_feats[0],
         }
 
 
 # ---------------------------------------------------------------------------
-# 5. Losses, Synthetic PyTorch Datasets & FCOS Box Decoder
+# 5. Spatial Heatmap Engine (Grad-CAM + Bias-Invariant Multi-Scale FCOS)
+# ---------------------------------------------------------------------------
+def _robust_normalize_2d(arr: np.ndarray) -> np.ndarray:
+    """Normalizes a 2D saliency map robustly to [0, 1] without zero-division."""
+    arr = np.nan_to_num(arr.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    lo = float(np.percentile(arr, 2.0))
+    hi = float(np.percentile(arr, 99.5))
+    if hi - lo < 1e-6:
+        lo, hi = float(arr.min()), float(arr.max())
+    if hi - lo < 1e-6:
+        return np.zeros_like(arr, dtype=np.float32)
+    return np.clip((arr - lo) / (hi - lo), 0.0, 1.0)
+
+
+def _smooth_heatmap_2d(hm: np.ndarray, target_hw: Tuple[int, int]) -> np.ndarray:
+    """Upsamples with bicubic interpolation and applies gentle box-filter smoothing."""
+    t = torch.from_numpy(hm).unsqueeze(0).unsqueeze(0).float()
+    t = F.interpolate(t, size=target_hw, mode="bicubic", align_corners=False)
+    # Two-pass separable smoothing eliminates stride-16/32 grid artifacts
+    t = F.avg_pool2d(t, kernel_size=9, stride=1, padding=4)
+    t = F.avg_pool2d(t, kernel_size=9, stride=1, padding=4)
+    out = t.squeeze(0).squeeze(0).numpy()
+    return _robust_normalize_2d(out)
+
+
+def run_inference_with_heatmap(
+    model: HybridCXRModel,
+    img_tensor: torch.Tensor,
+    target_cls_idx: int,
+    method: str = "Grad-CAM + FCOS Fusion",
+    target_hw: Tuple[int, int] = (256, 256),
+) -> Tuple[Dict[str, object], np.ndarray]:
+    """
+    Executes forward inference and computes a properly scaled, high-contrast
+    spatial activation heatmap for `target_cls_idx`.
+
+    Why this fixes the blank/dark heatmap bug:
+      FCOS `cls_logits` uses focal-prior bias (-4.595), which squashes raw
+      `sigmoid(cls_outs)` to ~0.01 everywhere. By combining Grad-CAM on C5/P3
+      with bias-invariant min-max normalized raw FCOS logits (P3 + P4), the
+      heatmap stays vivid, anatomically sharp, and well-calibrated in [0, 1].
+    """
+    model.eval()
+    model.zero_grad(set_to_none=True)
+
+    with torch.enable_grad():
+        img_in = img_tensor.detach().clone().requires_grad_(True)
+        outputs = model(img_in)
+        feat_c5 = outputs["feat_c5"]
+        feat_p3 = outputs["fpn_p3"]
+        target_logit = outputs["global_logits"][0, target_cls_idx]
+
+        grads_c5, grads_p3 = torch.autograd.grad(
+            target_logit,
+            [feat_c5, feat_p3],
+            retain_graph=False,
+            allow_unused=True,
+        )
+
+    def _gradcam_from_pair(feat: torch.Tensor, grad: Optional[torch.Tensor]) -> np.ndarray:
+        if grad is None:
+            return np.zeros(feat.shape[-2:], dtype=np.float32)
+        weights = grad.mean(dim=(2, 3), keepdim=True)
+        weighted = (weights * feat).sum(dim=1).squeeze(0)
+        cam_pos = F.relu(weighted).detach().cpu().numpy()
+        # Fallback if ReLU zeroes out an untrained network's map
+        if float(cam_pos.max()) < 1e-6:
+            cam_pos = weighted.abs().detach().cpu().numpy()
+        return _robust_normalize_2d(cam_pos)
+
+    cam_c5 = _gradcam_from_pair(feat_c5, grads_c5)
+    cam_p3 = _gradcam_from_pair(feat_p3, grads_p3)
+
+    # Bias-invariant multi-scale raw FCOS logits (P3 + P4) before sigmoid
+    with torch.no_grad():
+        p3_raw = outputs["cls_outs"][0][0, target_cls_idx].detach()
+        p4_raw = F.interpolate(
+            outputs["cls_outs"][1][:, target_cls_idx:target_cls_idx + 1].detach(),
+            size=p3_raw.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(0).squeeze(0)
+        fcos_raw = (0.65 * p3_raw + 0.35 * p4_raw).cpu().numpy()
+        fcos_map = _robust_normalize_2d(fcos_raw)
+
+        # Upsample C5 Grad-CAM to P3 grid for clean fusion
+        cam_c5_up = F.interpolate(
+            torch.from_numpy(cam_c5).unsqueeze(0).unsqueeze(0),
+            size=p3_raw.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(0).squeeze(0).numpy()
+
+    if method == "Grad-CAM (Semantic C5)":
+        fused = cam_c5_up
+    elif method == "FCOS Spatial Logits (Multi-Scale)":
+        fused = fcos_map
+    else:
+        fused = 0.50 * cam_c5_up + 0.25 * cam_p3 + 0.25 * fcos_map
+
+    smooth_hm = _smooth_heatmap_2d(fused, target_hw=target_hw)
+
+    detached_outputs = {
+        "global_logits": outputs["global_logits"].detach(),
+        "cls_outs": [t.detach() for t in outputs["cls_outs"]],
+        "reg_outs": [t.detach() for t in outputs["reg_outs"]],
+        "ctr_outs": [t.detach() for t in outputs["ctr_outs"]],
+    }
+    return detached_outputs, smooth_hm
+
+
+# ---------------------------------------------------------------------------
+# 6. Automated Diagnostic Classification & Clinical Suggestion Engine
+# ---------------------------------------------------------------------------
+def describe_anatomical_zone(cx: float, cy: float) -> str:
+    """
+    Maps normalized image coordinates (cx, cy) in [0, 1] to standard PA/AP
+    radiological lung zones (viewer's left = patient's Right lung).
+    """
+    if cx < 0.43:
+        side = "Right"
+    elif cx > 0.57:
+        side = "Left"
+    else:
+        side = "Central / Mediastinal"
+
+    if cy < 0.36:
+        vert = "Upper Zone (Apex)"
+    elif cy <= 0.62:
+        vert = "Mid Zone"
+    else:
+        vert = "Lower Zone / Base"
+
+    if side == "Central / Mediastinal":
+        return f"{side} ({vert})"
+    return f"{side} {vert}"
+
+
+def classify_and_suggest_diagnosis(
+    cal_probs: np.ndarray,
+    thresholds_df: Optional[pd.DataFrame],
+    pred_boxes: List[List[float]],
+    pred_labels: List[int],
+    heatmap: np.ndarray,
+    heatmap_cls_idx: int,
+) -> Dict[str, object]:
+    """
+    Synthesizes multi-label calibrated probabilities, dual operating thresholds,
+    airspace hierarchy rules, and spatial localization into a structured
+    diagnostic classification and clinical suggestion report.
+    """
+    findings = []
+    for c_idx, name in enumerate(CLASSES):
+        p = float(cal_probs[c_idx])
+        if thresholds_df is not None and c_idx < len(thresholds_df):
+            triage_t = float(thresholds_df.loc[c_idx, "Triage Threshold (>=90% Sens)"])
+            diag_t = float(thresholds_df.loc[c_idx, "Diagnostic Threshold (Youden J)"])
+        else:
+            triage_t, diag_t = 0.30, 0.55
+
+        if p >= diag_t:
+            tier = "DIAGNOSTIC POSITIVE"
+        elif p >= triage_t:
+            tier = "TRIAGE SUSPECT"
+        else:
+            tier = "LOW RISK"
+
+        # Determine anatomical localization from FCOS box or heatmap peak
+        cls_boxes = [b for b, l in zip(pred_boxes, pred_labels) if int(l) == c_idx]
+        if cls_boxes:
+            b = cls_boxes[0]
+            zone = describe_anatomical_zone(0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]))
+            loc_source = "FCOS Box"
+        elif c_idx == heatmap_cls_idx and heatmap is not None and float(heatmap.max()) > 0.1:
+            py, px = np.unravel_index(int(np.argmax(heatmap)), heatmap.shape)
+            zone = describe_anatomical_zone(px / max(heatmap.shape[1], 1), py / max(heatmap.shape[0], 1))
+            loc_source = "Heatmap Peak"
+        else:
+            zone = "Diffuse / Global Assessment"
+            loc_source = "Global Head"
+
+        findings.append({
+            "idx": c_idx,
+            "name": name,
+            "prob": p,
+            "triage_thr": triage_t,
+            "diag_thr": diag_t,
+            "tier": tier,
+            "zone": zone,
+            "loc_source": loc_source,
+            "knowledge": CLINICAL_KNOWLEDGE[name],
+        })
+
+    findings_sorted = sorted(findings, key=lambda x: x["prob"], reverse=True)
+    diag_pos = [f for f in findings_sorted if f["tier"] == "DIAGNOSTIC POSITIVE"]
+    triage_only = [f for f in findings_sorted if f["tier"] == "TRIAGE SUSPECT"]
+
+    # Avoid double-counting generic parent "Lung Opacity" when a specific airspace child is positive
+    specific_diag = [
+        f for f in diag_pos
+        if not (f["idx"] == PARENT_OPACITY_IDX and any(x["idx"] in CHILD_OPACITY_INDICES for x in diag_pos))
+    ]
+    specific_triage = [
+        f for f in triage_only
+        if not (f["idx"] == PARENT_OPACITY_IDX and any(x["idx"] in CHILD_OPACITY_INDICES for x in (diag_pos + triage_only)))
+    ]
+
+    # Overall abnormality probability (1 - prod(1 - p_i)) bounded by max prob
+    any_abnormal_prob = float(1.0 - np.prod(1.0 - np.clip(cal_probs, 0.0, 0.999)))
+    max_prob = float(np.max(cal_probs))
+
+    # Determine Primary Classification & Acuity Banner
+    ptx_finding = next((f for f in (diag_pos + triage_only) if f["name"] == "Pneumothorax"), None)
+    if ptx_finding is not None:
+        primary_class = "CRITICAL: Suspected Pneumothorax"
+        if len(specific_diag) > 1:
+            secondary = [f["name"] for f in specific_diag if f["name"] != "Pneumothorax"][:1]
+            if secondary:
+                primary_class += f" with {secondary[0]}"
+        acuity_level = "STAT / URGENT"
+        acuity_color = "#f43f5e"
+        summary_note = (
+            f"Pneumothorax exceeded clinical threshold ({ptx_finding['prob']:.1%}). "
+            "Immediate bedside evaluation is recommended to rule out tension physiology."
+        )
+    elif len(specific_diag) > 0:
+        top_names = [f["name"] for f in specific_diag[:2]]
+        primary_class = " + ".join(top_names)
+        urgent_set = {"Pneumonia", "Consolidation", "Pleural Effusion", "Pulmonary Edema"}
+        is_urgent = any(f["name"] in urgent_set and f["prob"] >= 0.65 for f in specific_diag)
+        acuity_level = "URGENT REVIEW" if is_urgent else "DIAGNOSTIC POSITIVE"
+        acuity_color = "#f97316" if is_urgent else "#f59e0b"
+        summary_note = (
+            f"{len(specific_diag)} finding(s) exceeded the Balanced Diagnostic threshold (Youden's J). "
+            f"Primary pattern points to {specific_diag[0]['knowledge']['category'].lower()}."
+        )
+    elif len(specific_triage) > 0:
+        top_t = specific_triage[0]
+        primary_class = f"Suspected {top_t['name']} (Indeterminate / Triage Flag)"
+        acuity_level = "PRIORITY TRIAGE"
+        acuity_color = "#eab308"
+        summary_note = (
+            f"No finding reached the strict diagnostic threshold, but {len(specific_triage)} finding(s) "
+            f"crossed the >=90% sensitivity triage cutoff—flagged for expedited radiologist review."
+        )
+    else:
+        primary_class = "No Acute Cardiopulmonary Abnormality Detected"
+        acuity_level = "ROUTINE / NORMAL"
+        acuity_color = "#10b981"
+        summary_note = (
+            f"All {NUM_CLASSES} thoracic pathology scores remained below the high-sensitivity triage threshold "
+            f"(highest score: {findings_sorted[0]['name']} at {findings_sorted[0]['prob']:.1%})."
+        )
+
+    # Select top differentials to display (flagged ones, or top 3 candidates if normal)
+    differentials = (specific_diag + specific_triage)[:4]
+    if not differentials:
+        differentials = findings_sorted[:3]
+
+    # Compose structured downloadable radiology-style preliminary summary
+    report_lines = [
+        "HYBRID CHEST X-RAY AI STUDIO — PRELIMINARY DECISION-SUPPORT IMPRESSION",
+        "=" * 70,
+        f"ACUITY TIER            : {acuity_level}",
+        f"PRIMARY CLASSIFICATION : {primary_class}",
+        f"PEAK CLASS CONFIDENCE  : {max_prob:.1%}",
+        f"OVERALL ABNORMALITY    : {any_abnormal_prob:.1%}",
+        "",
+        "TOP DIFFERENTIAL FINDINGS:",
+    ]
+    for rank, item in enumerate(differentials, start=1):
+        report_lines.append(
+            f"  {rank}. {item['name']} — {item['prob']:.1%} [{item['tier']}] | "
+            f"Location: {item['zone']} ({item['loc_source']})"
+        )
+        report_lines.append(f"     Differential : {item['knowledge']['differential']}")
+        report_lines.append(f"     Suggested Next Step: {item['knowledge']['workup']}")
+    report_lines.extend([
+        "",
+        "CLINICAL DISCLAIMER:",
+        "  Automated research/decision-support output only. Must be reviewed and",
+        "  correlated clinically by a qualified physician/radiologist.",
+    ])
+
+    return {
+        "primary_class": primary_class,
+        "acuity_level": acuity_level,
+        "acuity_color": acuity_color,
+        "summary_note": summary_note,
+        "max_prob": max_prob,
+        "any_abnormal_prob": any_abnormal_prob,
+        "diag_positives": specific_diag,
+        "triage_flags": specific_triage,
+        "differentials": differentials,
+        "all_findings": findings_sorted,
+        "report_text": "\n".join(report_lines),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Losses, Synthetic PyTorch Datasets & FCOS Box Decoder
 # ---------------------------------------------------------------------------
 class MaskedAsymmetricLoss(nn.Module):
     """Partial-label & uncertainty-masked Asymmetric Loss (ASL)."""
@@ -877,11 +1226,9 @@ class HybridMultiTaskLoss(nn.Module):
         pred_reg = torch.cat([r.flatten(2).transpose(1, 2) for r in reg_outs], dim=1)
         pred_ctr = torch.cat([t.flatten(2).transpose(1, 2) for t in ctr_outs], dim=1).squeeze(-1)
 
-        total_cls, total_reg, total_ctr = (
-            torch.tensor(0.0, device=device),
-            torch.tensor(0.0, device=device),
-            torch.tensor(0.0, device=device),
-        )
+        total_cls = torch.tensor(0.0, device=device)
+        total_reg = torch.tensor(0.0, device=device)
+        total_ctr = torch.tensor(0.0, device=device)
         total_pos = 0
         box_imgs = 0
 
@@ -1024,7 +1371,6 @@ class SyntheticStage1Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         rng = np.random.default_rng(self.seed + idx)
         view = str(rng.choice(["PA", "AP"], p=[0.6, 0.4]))
-        # Portable AP has higher base prevalence of Effusion/Edema (simulating ICU confounding)
         chosen = []
         if rng.random() < (0.45 if view == "AP" else 0.25):
             chosen.append("Pleural Effusion")
@@ -1040,10 +1386,9 @@ class SyntheticStage1Dataset(Dataset):
         img, labels, _, _ = generate_synthetic_cxr_phantom(
             chosen, img_size=self.img_size, view_position=view, seed=self.seed + idx
         )
-        # Simulate NLP report hedging (-1 uncertain labels) and apply U-Ignore/U-Ones/U-Zeros
         mask = np.ones(NUM_CLASSES, dtype=np.float32)
         for c_idx, c_name in enumerate(CLASSES):
-            if rng.random() < 0.12:  # Uncertain report mention (-1)
+            if rng.random() < 0.12:
                 pol = self.policy.get(c_name, "U-Ignore")
                 if pol == "U-Ignore":
                     mask[c_idx] = 0.0
@@ -1099,7 +1444,6 @@ class SyntheticStage2Dataset(Dataset):
         )
         mask = np.array(DATASET_LABEL_MASKS[ds_name], dtype=np.float32)
 
-        # For RSNA, filter boxes to airspace opacities only
         if ds_name == "rsna":
             filt = [(b, l) for b, l in zip(boxes, box_labels) if l in (0, 1)]
             boxes = [x[0] for x in filt]
@@ -1138,7 +1482,7 @@ def make_balanced_sampler(dataset_names: List[str], weights_map: Dict[str, float
 
 
 # ---------------------------------------------------------------------------
-# 6. Stage 3 Calibration (Temperature Scaling), Dual Thresholds & OOD Audit
+# 8. Stage 3 Calibration (Temperature Scaling), Dual Thresholds & OOD Audit
 # ---------------------------------------------------------------------------
 def compute_ece(probs: np.ndarray, targets: np.ndarray, n_bins: int = 10) -> float:
     """Expected Calibration Error (ECE) over equal-width confidence bins."""
@@ -1160,10 +1504,7 @@ def fit_per_class_temperature_scaling(
     steps: int = 120,
     lr: float = 0.05,
 ) -> np.ndarray:
-    """
-    Fits an independent scalar temperature T_c > 0 for every pathology class by
-    minimizing Negative Log-Likelihood (BCE with logits) on the validation set.
-    """
+    """Fits per-class scalar temperature T_c > 0 by minimizing validation NLL."""
     num_classes = val_logits.shape[1]
     temperatures = np.ones(num_classes, dtype=np.float32)
 
@@ -1189,11 +1530,7 @@ def compute_dual_operating_thresholds(
     targets: np.ndarray,
     target_sensitivity: float = 0.90,
 ) -> pd.DataFrame:
-    """
-    Computes two clinical operating thresholds per pathology:
-      1. High-Sensitivity Triage Threshold (>= target_sensitivity, e.g. 90%)
-      2. Balanced Diagnostic Threshold (maximizing Youden's J = TPR - FPR)
-    """
+    """Computes High-Sensitivity Triage and Youden's J Diagnostic thresholds."""
     rows = []
     for c, name in enumerate(CLASSES):
         y = targets[:, c]
@@ -1214,7 +1551,6 @@ def compute_dual_operating_thresholds(
         fpr, tpr, thresholds = safe_roc_curve(y, p)
         valid_sens = np.where(tpr >= target_sensitivity)[0]
         if len(valid_sens) > 0:
-            # Highest threshold that still achieves >= target_sensitivity
             triage_idx = valid_sens[0]
             triage_thr = float(np.clip(thresholds[triage_idx], 0.02, 0.95))
             triage_sens = float(tpr[triage_idx])
@@ -1239,11 +1575,7 @@ def compute_dual_operating_thresholds(
 
 
 def generate_realistic_ood_audit_cohort(n_samples: int = 1200, seed: int = 2026) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    """
-    Generates a realistic validation / BRAX OOD evaluation cohort with raw
-    overconfident focal-loss logits, ground-truth labels, and subgroup metadata
-    (PA vs AP, Tube-Free vs Chest/ET Tube, Sex, Age Quartiles).
-    """
+    """Generates a validation / BRAX OOD audit cohort with subgroup metadata."""
     rng = np.random.default_rng(seed)
     views = rng.choice(["PA", "AP"], size=n_samples, p=[0.68, 0.32])
     sex = rng.choice(["Female", "Male"], size=n_samples, p=[0.51, 0.49])
@@ -1262,13 +1594,10 @@ def generate_realistic_ood_audit_cohort(n_samples: int = 1200, seed: int = 2026)
     for c in range(NUM_CLASSES):
         base_p = prevalence[c] * np.where(views == "AP", 1.35, 0.85)
         targets[:, c] = (rng.random(n_samples) < np.clip(base_p, 0.02, 0.80)).astype(np.float32)
-        # Simulate strong separation + realistic focal-loss overconfidence (temperature ~ 1.85)
         signal = np.where(targets[:, c] > 0.5, 2.35, -2.55)
-        # Slight OOD shift on AP / support-device studies for realistic subgroup auditing
         shift_noise = np.where(support_dev == "Support Device Present", 1.15, 0.95)
         logits[:, c] = (signal + rng.normal(0.0, shift_noise, size=n_samples)) * 1.75
 
-    # Enforce hierarchical consistency on ground truth
     child_any = targets[:, list(CHILD_OPACITY_INDICES)].max(axis=1)
     targets[:, PARENT_OPACITY_IDX] = np.maximum(targets[:, PARENT_OPACITY_IDX], child_any)
 
@@ -1283,7 +1612,7 @@ def generate_realistic_ood_audit_cohort(n_samples: int = 1200, seed: int = 2026)
 
 
 # ---------------------------------------------------------------------------
-# 7. Visualization Helpers (SVG Architecture Diagram & Clinical Overlay)
+# 9. Visualization Helpers (SVG Architecture Diagram & Clinical Overlay)
 # ---------------------------------------------------------------------------
 ARCHITECTURE_SVG = """
 <div style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); border-radius: 14px; padding: 18px; border: 1px solid #334155;">
@@ -1306,7 +1635,6 @@ ARCHITECTURE_SVG = """
     </linearGradient>
   </defs>
 
-  <!-- Stage 1 -->
   <rect x="14" y="18" width="235" height="248" rx="12" fill="url(#stage1Grad)" stroke="#38bdf8" stroke-width="1.4"/>
   <text x="28" y="42" fill="#38bdf8" font-size="13" font-weight="700">STAGE 1: PRETRAINING</text>
   <text x="28" y="59" fill="#cbd5e1" font-size="11">CheXpert Plus + MIMIC-CXR (~500k)</text>
@@ -1320,11 +1648,9 @@ ARCHITECTURE_SVG = """
   <text x="131" y="214" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">U-Ignore / U-Ones ASL</text>
   <text x="131" y="232" text-anchor="middle" fill="#94a3b8" font-size="10">Handles noisy NLP (-1) hedging</text>
 
-  <!-- Arrow 1->2 -->
   <line x1="252" y1="98" x2="288" y2="98" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
   <text x="270" y="88" text-anchor="middle" fill="#94a3b8" font-size="9">Weights</text>
 
-  <!-- Stage 2 -->
   <rect x="292" y="18" width="405" height="248" rx="12" fill="url(#stage2Grad)" stroke="#a78bfa" stroke-width="1.4"/>
   <text x="308" y="42" fill="#c4b5fd" font-size="13" font-weight="700">STAGE 2: CLEAN DUAL-HEAD FINE-TUNING</text>
   <text x="308" y="59" fill="#cbd5e1" font-size="11">VinDr-CXR (50%) + RSNA (30%) + PadChest-GR (20%)</text>
@@ -1353,10 +1679,8 @@ ARCHITECTURE_SVG = """
   <text x="597" y="206" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">Laterality-Safe Augs</text>
   <text x="597" y="223" text-anchor="middle" fill="#94a3b8" font-size="10">No H-Flip • Affine ±8°</text>
 
-  <!-- Arrow 2->3 -->
   <line x1="700" y1="142" x2="736" y2="142" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- Stage 3 -->
   <rect x="740" y="18" width="226" height="248" rx="12" fill="url(#stage3Grad)" stroke="#34d399" stroke-width="1.4"/>
   <text x="756" y="42" fill="#34d399" font-size="13" font-weight="700">STAGE 3: CALIBRATION</text>
   <text x="756" y="59" fill="#cbd5e1" font-size="11">VinDr Test + BRAX OOD (40.9k)</text>
@@ -1380,21 +1704,55 @@ def render_cxr_with_boxes_and_heatmap(
     box_labels: Optional[List[int]] = None,
     box_scores: Optional[List[float]] = None,
     heatmap: Optional[np.ndarray] = None,
-    heatmap_alpha: float = 0.35,
+    heatmap_alpha: float = 0.55,
+    heatmap_cmap: str = "turbo",
+    show_peak_marker: bool = False,
     title: str = "Chest X-Ray Grounding",
 ) -> plt.Figure:
-    """Renders a clean clinical chest X-ray plot with optional heatmap & FCOS boxes."""
-    fig, ax = plt.subplots(figsize=(5.5, 5.5), dpi=130)
+    """
+    Renders a clinical chest X-ray with a soft-alpha transparent RGBA heatmap
+    overlay (preventing dark background washing), calibrated colorbar, and FCOS boxes.
+    """
+    has_hm = heatmap is not None and heatmap_alpha > 0.0
+    fig, ax = plt.subplots(figsize=(6.0 if has_hm else 5.4, 5.4), dpi=130)
     fig.patch.set_facecolor("#0f172a")
     ax.set_facecolor("#0f172a")
     h, w = img_gray.shape[:2]
     ax.imshow(img_gray, cmap="gray", vmin=0.0, vmax=1.0)
 
-    if heatmap is not None:
-        hm_pil = Image.fromarray((np.clip(heatmap, 0.0, 1.0) * 255).astype(np.uint8)).resize(
-            (w, h), Image.Resampling.BILINEAR
-        )
-        ax.imshow(np.asarray(hm_pil) / 255.0, cmap="magma", alpha=heatmap_alpha, vmin=0.0, vmax=1.0)
+    if has_hm:
+        hm_norm = _robust_normalize_2d(heatmap)
+        if hm_norm.shape != (h, w):
+            hm_pil = Image.fromarray((hm_norm * 255.0).astype(np.uint8)).resize(
+                (w, h), Image.Resampling.BICUBIC
+            )
+            hm_norm = np.asarray(hm_pil, dtype=np.float32) / 255.0
+
+        cmap_obj = plt.get_cmap(heatmap_cmap)
+        rgba = cmap_obj(hm_norm)
+        # Keep low-activation pixels transparent so lung parenchyma remains crisp
+        soft_mask = np.clip((hm_norm - 0.14) / 0.86, 0.0, 1.0) ** 0.80
+        rgba[..., 3] = soft_mask * float(heatmap_alpha)
+        ax.imshow(rgba)
+
+        if show_peak_marker and float(hm_norm.max()) > 0.1:
+            py, px = np.unravel_index(int(np.argmax(hm_norm)), hm_norm.shape)
+            ax.scatter(
+                [px], [py], s=95, marker="+", linewidths=2.0,
+                color="#ffffff", zorder=6,
+            )
+            ax.scatter(
+                [px], [py], s=140, facecolors="none", edgecolors="#facc15",
+                linewidths=1.4, zorder=6,
+            )
+
+        sm = cm.ScalarMappable(cmap=cmap_obj, norm=mpl_colors.Normalize(vmin=0.0, vmax=1.0))
+        sm.set_array([])
+        cbar = fig.colorbar(sm, ax=ax, fraction=0.042, pad=0.025)
+        cbar.set_label("Relative Activation", color="#cbd5e1", fontsize=8.5)
+        cbar.ax.yaxis.set_tick_params(color="#94a3b8", labelsize=7.5)
+        plt.setp(plt.getp(cbar.ax.axes, "yticklabels"), color="#cbd5e1")
+        cbar.outline.set_edgecolor("#334155")
 
     palette = [
         "#38bdf8", "#f43f5e", "#fb923c", "#facc15",
@@ -1419,9 +1777,13 @@ def render_cxr_with_boxes_and_heatmap(
                 bbox=dict(facecolor=color, alpha=0.92, edgecolor="none", pad=1.8),
             )
 
-    ax.set_title(title, color="#f8fafc", fontsize=11, fontweight="bold", pad=8)
+    # Subtle R/L radiological orientation markers
+    ax.text(8, 18, "R", color="#94a3b8", fontsize=10, fontweight="bold", alpha=0.85)
+    ax.text(w - 18, 18, "L", color="#94a3b8", fontsize=10, fontweight="bold", alpha=0.85)
+
+    ax.set_title(title, color="#f8fafc", fontsize=10.5, fontweight="bold", pad=8)
     ax.axis("off")
-    fig.tight_layout(pad=0.3)
+    fig.tight_layout(pad=0.35)
     return fig
 
 
@@ -1451,10 +1813,11 @@ def plot_metric_curves(history_df: pd.DataFrame, y_cols: List[str], title: str):
         ax.legend()
         ax.grid(alpha=0.25)
         st.pyplot(fig)
+        plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
-# 8. Streamlit Session State & Styling
+# 10. Streamlit Session State & Styling
 # ---------------------------------------------------------------------------
 def init_session_state():
     defaults = {
@@ -1485,11 +1848,17 @@ def inject_custom_css():
         }
         .pill-ok { background: rgba(16, 185, 129, 0.16); color: #10b981; border: 1px solid rgba(16,185,129,0.4); }
         .pill-wait { background: rgba(148, 163, 184, 0.14); color: #94a3b8; border: 1px solid rgba(148,163,184,0.3); }
-        .pill-urgent { background: rgba(244, 63, 94, 0.18); color: #fb7185; border: 1px solid rgba(244,63,94,0.45); }
-        .pill-diag { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); }
         .card-box {
             border-radius: 12px; padding: 14px 16px; border: 1px solid rgba(148,163,184,0.22);
             background: rgba(30, 41, 59, 0.25); margin-bottom: 12px;
+        }
+        .diag-banner {
+            border-radius: 12px; padding: 16px 20px; margin-bottom: 14px;
+            background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148,163,184,0.25);
+        }
+        .diff-card {
+            border-radius: 10px; padding: 12px 14px; margin-bottom: 10px;
+            background: rgba(30, 41, 59, 0.35); border: 1px solid rgba(148,163,184,0.2);
         }
         </style>
         """,
@@ -1498,7 +1867,7 @@ def inject_custom_css():
 
 
 # ---------------------------------------------------------------------------
-# 9. Individual Pipeline Views
+# 11. Individual Pipeline Views
 # ---------------------------------------------------------------------------
 def page_overview():
     st.title("Hybrid Chest X-Ray AI Studio")
@@ -1550,7 +1919,11 @@ def page_overview():
     }
     rev_map = {v: k for k, v in backbone_options.items()}
     curr_label = rev_map.get(st.session_state["backbone_choice"], list(backbone_options.keys())[0])
-    selected_label = st.selectbox("Select Vision Encoder Architecture", list(backbone_options.keys()), index=list(backbone_options.keys()).index(curr_label))
+    selected_label = st.selectbox(
+        "Select Vision Encoder Architecture",
+        list(backbone_options.keys()),
+        index=list(backbone_options.keys()).index(curr_label),
+    )
     st.session_state["backbone_choice"] = backbone_options[selected_label]
 
     col_a, col_b, col_c, col_d = st.columns(4)
@@ -1609,25 +1982,30 @@ def page_step1_2_data():
                         force_invert_monochrome1=invert_mono1,
                         clip_percentile=clip_pct,
                     )
-                    st.pyplot(render_cxr_with_boxes_and_heatmap(proc_img, title=f"Preprocessed Study ({target_sz}×{target_sz})"))
+                    fig = render_cxr_with_boxes_and_heatmap(proc_img, title=f"Preprocessed Study ({target_sz}×{target_sz})")
+                    st.pyplot(fig)
+                    plt.close(fig)
                     st.json(meta)
                 else:
                     raw_img, _, demo_boxes, demo_lbls = generate_synthetic_cxr_phantom(
                         ["Pneumonia", "Pleural Effusion"], img_size=320, view_position="PA", seed=7, monochrome1=use_mono1_demo
                     )
-                    # Simulate non-square portable radiograph aspect ratio (320x260)
                     rect_raw = raw_img[:, 30:290]
                     fixed = (1.0 - rect_raw) if (use_mono1_demo and invert_mono1) else rect_raw
                     padded_img, adj_boxes, pad_meta = letterbox_pad_and_resize(fixed, target_size=target_sz, boxes=demo_boxes)
 
                     c_raw, c_proc = st.columns(2)
                     with c_raw:
-                        st.pyplot(render_cxr_with_boxes_and_heatmap(rect_raw, title="Raw Input (Non-Square / MONO1)"))
+                        fig_r = render_cxr_with_boxes_and_heatmap(rect_raw, title="Raw Input (Non-Square / MONO1)")
+                        st.pyplot(fig_r)
+                        plt.close(fig_r)
                     with c_proc:
-                        st.pyplot(render_cxr_with_boxes_and_heatmap(
+                        fig_p = render_cxr_with_boxes_and_heatmap(
                             padded_img, boxes=adj_boxes, box_labels=demo_lbls,
                             title=f"Standardized ({target_sz}×{target_sz} Letterbox)",
-                        ))
+                        )
+                        st.pyplot(fig_p)
+                        plt.close(fig_p)
                     st.caption(f"Padding metadata applied identically to image & bounding boxes: `{pad_meta}`")
             except Exception as exc:
                 st.error(f"Preprocessing error: {exc}")
@@ -1685,7 +2063,7 @@ def page_step1_2_data():
                         lbl[1] = 1
                         lbl[0] = 1
                     if ds != "rsna" and rng.random() < 0.28:
-                        lbl[4] = 1  # Pleural Effusion
+                        lbl[4] = 1
                     rows.append({
                         "study_id": f"{pid}_S{s_idx}",
                         "patient_id": pid,
@@ -1699,7 +2077,7 @@ def page_step1_2_data():
             mdf = pd.DataFrame(rows)
             if HAS_SKLEARN:
                 sgkf = StratifiedGroupKFold(n_splits=5)
-                train_idx, val_idx = next(sgkf.split(mdf, mdf["primary_strat"], groups=mdf["patient_id"]))
+                _, val_idx = next(sgkf.split(mdf, mdf["primary_strat"], groups=mdf["patient_id"]))
                 mdf["split"] = "train"
                 mdf.loc[val_idx, "split"] = "val"
             else:
@@ -1707,7 +2085,6 @@ def page_step1_2_data():
                 val_pids = set(unique_pids[: max(len(unique_pids) // 5, 1)])
                 mdf["split"] = mdf["patient_id"].apply(lambda p: "val" if p in val_pids else "train")
 
-            # Verify zero patient overlap
             overlap = set(mdf[mdf["split"] == "train"]["patient_id"]).intersection(
                 set(mdf[mdf["split"] == "val"]["patient_id"])
             )
@@ -1790,7 +2167,6 @@ def page_step3_stage1():
                 progress.progress(ep / int(epochs))
                 status.info(f"Epoch {ep}/{epochs} — Masked ASL Loss: {avg_loss:.4f} ({model.backbone_desc})")
 
-            # Export encoder-only state dict (drops FiLM ViewPosition conditioning)
             enc_state = {k: v.cpu() for k, v in model.encoder.state_dict().items()}
             st.session_state["stage1_encoder_state"] = enc_state
             st.session_state["stage1_history"] = pd.DataFrame(history)
@@ -1804,7 +2180,6 @@ def page_step3_stage1():
             ["Stage1_Masked_ASL"],
             "Stage 1 Weakly-Supervised Pretraining Loss",
         )
-        # Allow saving Stage 1 encoder weights to disk
         buf = io.BytesIO()
         torch.save({"encoder": st.session_state["stage1_encoder_state"], "backbone": st.session_state["backbone_choice"]}, buf)
         st.download_button(
@@ -1813,6 +2188,113 @@ def page_step3_stage1():
             file_name="stage1_convnext_encoder.pt",
             mime="application/octet-stream",
         )
+
+
+def _run_stage2_training_job(
+    epochs: int,
+    n_train: int,
+    batch_size: int,
+    img_size: int,
+    backbone_lr: float,
+    head_lr: float,
+    box_weight: float,
+    hier_weight: float,
+    weights_map: Dict[str, float],
+    load_s1: bool,
+) -> pd.DataFrame:
+    """Reusable Stage 2 dual-head trainer (used in Step 4 and Workbench Quick-Train)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    progress = st.progress(0.0)
+    status = st.empty()
+
+    train_ds = SyntheticStage2Dataset(num_samples=int(n_train), img_size=int(img_size), seed=1000)
+    val_ds = SyntheticStage2Dataset(num_samples=max(int(n_train) // 3, 12), img_size=int(img_size), seed=5000)
+    sampler = make_balanced_sampler(train_ds.datasets, weights_map)
+    train_loader = DataLoader(train_ds, batch_size=int(batch_size), sampler=sampler, collate_fn=stage2_collate_fn)
+    val_loader = DataLoader(val_ds, batch_size=int(batch_size), shuffle=False, collate_fn=stage2_collate_fn)
+
+    model = HybridCXRModel(
+        backbone_choice=st.session_state["backbone_choice"],
+        num_classes=NUM_CLASSES,
+        fpn_channels=128,
+        pretrained=False,
+    ).to(device)
+
+    if load_s1 and st.session_state["stage1_encoder_state"] is not None:
+        missing, unexpected = model.encoder.load_state_dict(
+            st.session_state["stage1_encoder_state"], strict=False
+        )
+        st.toast(f"Loaded Stage 1 encoder (missing={len(missing)}, unexpected={len(unexpected)})")
+
+    criterion = HybridMultiTaskLoss(box_loss_weight=float(box_weight), hierarchy_weight=float(hier_weight))
+    enc_params = [p for n, p in model.named_parameters() if n.startswith("encoder.") and p.requires_grad]
+    head_params = [p for n, p in model.named_parameters() if not n.startswith("encoder.") and p.requires_grad]
+    optimizer = torch.optim.AdamW([
+        {"params": enc_params, "lr": float(backbone_lr), "weight_decay": 1e-2},
+        {"params": head_params, "lr": float(head_lr), "weight_decay": 1e-2},
+    ])
+
+    history = []
+    for ep in range(1, int(epochs) + 1):
+        model.train()
+        sums = {"loss_total": 0.0, "loss_cls": 0.0, "loss_hier": 0.0, "loss_box": 0.0}
+        for batch in train_loader:
+            imgs = batch["images"].to(device)
+            batch_gpu = {
+                **batch,
+                "labels": batch["labels"].to(device),
+                "label_mask": batch["label_mask"].to(device),
+                "has_boxes": batch["has_boxes"].to(device),
+            }
+            optimizer.zero_grad(set_to_none=True)
+            outputs = model(imgs)
+            loss, m_step = criterion(outputs, batch_gpu)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            for k in sums:
+                sums[k] += m_step[k]
+
+        model.eval()
+        val_probs, val_targets, val_masks = [], [], []
+        with torch.no_grad():
+            for vb in val_loader:
+                vout = model(vb["images"].to(device))
+                val_probs.append(torch.sigmoid(vout["global_logits"]).cpu().numpy())
+                val_targets.append(vb["labels"].numpy())
+                val_masks.append(vb["label_mask"].numpy())
+
+        vp = np.concatenate(val_probs, axis=0)
+        vt = np.concatenate(val_targets, axis=0)
+        vm = np.concatenate(val_masks, axis=0)
+        aurocs = [
+            safe_roc_auc(vt[vm[:, c] > 0.5, c], vp[vm[:, c] > 0.5, c])
+            for c in range(NUM_CLASSES)
+        ]
+        aurocs = [a for a in aurocs if not math.isnan(a)]
+        macro_auroc = float(np.mean(aurocs)) if aurocs else 0.5
+
+        n_steps = max(len(train_loader), 1)
+        row = {
+            "Epoch": ep,
+            "Total_Loss": round(sums["loss_total"] / n_steps, 4),
+            "Cls_ASL": round(sums["loss_cls"] / n_steps, 4),
+            "Box_FCOS": round(sums["loss_box"] / n_steps, 4),
+            "Hierarchy_Loss": round(sums["loss_hier"] / n_steps, 4),
+            "Val_Macro_AUROC": round(macro_auroc, 4),
+        }
+        history.append(row)
+        progress.progress(ep / int(epochs))
+        status.info(
+            f"Epoch {ep}/{epochs} | Total: {row['Total_Loss']:.4f} "
+            f"(Cls={row['Cls_ASL']:.4f}, Box={row['Box_FCOS']:.4f}) | Val AUROC: {row['Val_Macro_AUROC']:.4f}"
+        )
+
+    st.session_state["stage2_model"] = model.cpu()
+    history_df = pd.DataFrame(history)
+    st.session_state["stage2_history"] = history_df
+    status.success("Stage 2 Dual-Head Fine-Tuning complete! Trained weights active in Clinical Workbench.")
+    return history_df
 
 
 def page_step4_stage2():
@@ -1848,102 +2330,19 @@ def page_step4_stage2():
     )
 
     if st.button("Run Stage 2 Dual-Head Fine-Tuning", type="primary"):
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        progress = st.progress(0.0)
-        status = st.empty()
         try:
-            train_ds = SyntheticStage2Dataset(num_samples=int(n_train), img_size=int(img_size), seed=1000)
-            val_ds = SyntheticStage2Dataset(num_samples=max(int(n_train) // 3, 12), img_size=int(img_size), seed=5000)
-
-            sampler = make_balanced_sampler(
-                train_ds.datasets,
-                {"vindr": w_vindr, "rsna": w_rsna, "padchest_gr": w_pad},
+            _run_stage2_training_job(
+                epochs=int(epochs),
+                n_train=int(n_train),
+                batch_size=int(batch_size),
+                img_size=int(img_size),
+                backbone_lr=float(backbone_lr),
+                head_lr=float(head_lr),
+                box_weight=float(box_weight),
+                hier_weight=float(hier_weight),
+                weights_map={"vindr": w_vindr, "rsna": w_rsna, "padchest_gr": w_pad},
+                load_s1=load_s1,
             )
-            train_loader = DataLoader(train_ds, batch_size=int(batch_size), sampler=sampler, collate_fn=stage2_collate_fn)
-            val_loader = DataLoader(val_ds, batch_size=int(batch_size), shuffle=False, collate_fn=stage2_collate_fn)
-
-            model = HybridCXRModel(
-                backbone_choice=st.session_state["backbone_choice"],
-                num_classes=NUM_CLASSES,
-                fpn_channels=128,
-                pretrained=False,
-            ).to(device)
-
-            if load_s1 and st.session_state["stage1_encoder_state"] is not None:
-                missing, unexpected = model.encoder.load_state_dict(
-                    st.session_state["stage1_encoder_state"], strict=False
-                )
-                st.toast(f"Loaded Stage 1 encoder (missing={len(missing)}, unexpected={len(unexpected)})")
-
-            criterion = HybridMultiTaskLoss(box_loss_weight=float(box_weight), hierarchy_weight=float(hier_weight))
-
-            enc_params = [p for n, p in model.named_parameters() if n.startswith("encoder.") and p.requires_grad]
-            head_params = [p for n, p in model.named_parameters() if not n.startswith("encoder.") and p.requires_grad]
-            optimizer = torch.optim.AdamW([
-                {"params": enc_params, "lr": float(backbone_lr), "weight_decay": 1e-2},
-                {"params": head_params, "lr": float(head_lr), "weight_decay": 1e-2},
-            ])
-
-            history = []
-            for ep in range(1, int(epochs) + 1):
-                model.train()
-                sums = {"loss_total": 0.0, "loss_cls": 0.0, "loss_hier": 0.0, "loss_box": 0.0}
-                for batch in train_loader:
-                    imgs = batch["images"].to(device)
-                    batch_gpu = {
-                        **batch,
-                        "labels": batch["labels"].to(device),
-                        "label_mask": batch["label_mask"].to(device),
-                        "has_boxes": batch["has_boxes"].to(device),
-                    }
-                    optimizer.zero_grad(set_to_none=True)
-                    outputs = model(imgs)
-                    loss, m_step = criterion(outputs, batch_gpu)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    optimizer.step()
-                    for k in sums:
-                        sums[k] += m_step[k]
-
-                # Validation pass (Macro AUROC)
-                model.eval()
-                val_probs, val_targets, val_masks = [], [], []
-                with torch.no_grad():
-                    for vb in val_loader:
-                        vout = model(vb["images"].to(device))
-                        val_probs.append(torch.sigmoid(vout["global_logits"]).cpu().numpy())
-                        val_targets.append(vb["labels"].numpy())
-                        val_masks.append(vb["label_mask"].numpy())
-
-                vp = np.concatenate(val_probs, axis=0)
-                vt = np.concatenate(val_targets, axis=0)
-                vm = np.concatenate(val_masks, axis=0)
-                aurocs = [
-                    safe_roc_auc(vt[vm[:, c] > 0.5, c], vp[vm[:, c] > 0.5, c])
-                    for c in range(NUM_CLASSES)
-                ]
-                aurocs = [a for a in aurocs if not math.isnan(a)]
-                macro_auroc = float(np.mean(aurocs)) if aurocs else 0.5
-
-                n_steps = max(len(train_loader), 1)
-                row = {
-                    "Epoch": ep,
-                    "Total_Loss": round(sums["loss_total"] / n_steps, 4),
-                    "Cls_ASL": round(sums["loss_cls"] / n_steps, 4),
-                    "Box_FCOS": round(sums["loss_box"] / n_steps, 4),
-                    "Hierarchy_Loss": round(sums["loss_hier"] / n_steps, 4),
-                    "Val_Macro_AUROC": round(macro_auroc, 4),
-                }
-                history.append(row)
-                progress.progress(ep / int(epochs))
-                status.info(
-                    f"Epoch {ep}/{epochs} | Total: {row['Total_Loss']:.4f} "
-                    f"(Cls={row['Cls_ASL']:.4f}, Box={row['Box_FCOS']:.4f}) | Val AUROC: {row['Val_Macro_AUROC']:.4f}"
-                )
-
-            st.session_state["stage2_model"] = model.cpu()
-            st.session_state["stage2_history"] = pd.DataFrame(history)
-            status.success("Stage 2 Dual-Head Fine-Tuning complete! Model loaded into Live Clinical Workbench.")
         except Exception as exc:
             st.error(f"Stage 2 training failed: {exc}")
 
@@ -1985,7 +2384,6 @@ def page_step5_6_calibration_ood():
     if st.button("Fit Temperature Scaling & Run Subgroup OOD Audit", type="primary"):
         with st.spinner("Optimizing per-class NLL temperatures and computing subgroup metrics..."):
             raw_logits, targets, meta_df = generate_realistic_ood_audit_cohort(n_samples=int(n_eval))
-            # Split 40% validation for temperature/threshold fitting, 60% OOD test for unbiased audit
             split_idx = int(0.4 * len(raw_logits))
             val_logits, val_targets = raw_logits[:split_idx], targets[:split_idx]
             test_logits, test_targets = raw_logits[split_idx:], targets[split_idx:]
@@ -2064,6 +2462,7 @@ def page_step5_6_calibration_ood():
                 ax.plot(bin_centers, cal_acc, "s-", label=f"Calibrated (T={temps[c_idx]:.2f})")
                 ax.legend()
                 st.pyplot(fig)
+                plt.close(fig)
 
         with t_thr:
             st.dataframe(st.session_state["thresholds_df"], use_container_width=True, hide_index=True)
@@ -2108,18 +2507,16 @@ def page_step5_6_calibration_ood():
 
 
 def page_inference_workbench():
-    st.header("Clinical Inference & Spatial Grounding Workbench")
+    st.header("Clinical Inference, Spatial Heatmap & Diagnostic Classification")
     st.markdown(
-        "Runs the active **HybridCXRModel** (`ConvNeXt + FPN + FCOS + MIL Bridge`) with Stage 3 "
-        "temperature scaling and dual triage/diagnostic thresholds on uploaded DICOM/PNG studies or clinical phantom cases."
+        "Runs the active **HybridCXRModel** (`ConvNeXt + FPN + FCOS + MIL Bridge`) with "
+        "**Grad-CAM + Multi-Scale FCOS Fusion heatmaps**, Stage 3 temperature calibration, "
+        "and automated **Diagnostic Classification & Clinical Decision Support**."
     )
 
-    # Ensure a model is ready even if user jumps directly to inference
+    # Check if Stage 2 model has been fine-tuned in session
+    is_trained = st.session_state["stage2_history"] is not None
     if st.session_state["stage2_model"] is None:
-        st.info(
-            "No fine-tuned Stage 2 weights in session yet—initializing an active `HybridCXRModel` instance "
-            "for live architectural inference. (Run **Step 4** first to use your trained weights.)"
-        )
         st.session_state["stage2_model"] = HybridCXRModel(
             backbone_choice=st.session_state["backbone_choice"],
             num_classes=NUM_CLASSES,
@@ -2127,10 +2524,37 @@ def page_inference_workbench():
             pretrained=False,
         )
 
+    if not is_trained:
+        col_warn, col_btn = st.columns([3.2, 1.2])
+        with col_warn:
+            st.warning(
+                "Using freshly initialized (untrained) weights—predictions & heatmaps will reflect random initialization "
+                "until fine-tuned. Run **Step 4** or click **Quick-Train Demo** to train the model right here."
+            )
+        with col_btn:
+            if st.button("Quick-Train Demo (3 Epochs)", type="primary", use_container_width=True):
+                _run_stage2_training_job(
+                    epochs=3,
+                    n_train=32,
+                    batch_size=8,
+                    img_size=128,
+                    backbone_lr=5e-4,
+                    head_lr=1.5e-3,
+                    box_weight=1.0,
+                    hier_weight=0.25,
+                    weights_map=DATASET_TARGET_WEIGHTS,
+                    load_s1=st.session_state["stage1_encoder_state"] is not None,
+                )
+                st.rerun()
+
     col_ctrl, col_view = st.columns([1.05, 1.35])
 
     with col_ctrl:
-        source_mode = st.radio("Study Input Source", ["Built-in Clinical Phantom Cases", "Upload DICOM / PNG / JPG"], horizontal=True)
+        source_mode = st.radio(
+            "Study Input Source",
+            ["Built-in Clinical Phantom Cases", "Upload DICOM / PNG / JPG"],
+            horizontal=True,
+        )
         uploaded_file = None
         gt_boxes, gt_labels = [], []
 
@@ -2156,10 +2580,21 @@ def page_inference_workbench():
             }
             path_list, view_p = preset_map[preset]
 
-        heatmap_cls = st.selectbox("Spatial Attention Heatmap Target", CLASSES, index=1)
-        heatmap_alpha = st.slider("Heatmap Opacity", 0.0, 0.75, 0.35, 0.05)
+        st.markdown("##### Spatial Heatmap & Box Controls")
+        heatmap_cls = st.selectbox("Spatial Heatmap Target Class", CLASSES, index=1)
+        heatmap_method = st.selectbox(
+            "Heatmap Method",
+            ["Grad-CAM + FCOS Fusion", "Grad-CAM (Semantic C5)", "FCOS Spatial Logits (Multi-Scale)"],
+            index=0,
+        )
+        c_hm1, c_hm2 = st.columns(2)
+        heatmap_alpha = c_hm1.slider("Heatmap Opacity", 0.0, 0.85, 0.60, 0.05)
+        heatmap_cmap = c_hm2.selectbox("Colormap", ["turbo", "inferno", "magma", "jet"], index=0)
+
         box_thresh = st.slider("FCOS Box Confidence Threshold", 0.05, 0.80, 0.25, 0.05)
-        show_gt = st.checkbox("Overlay Reference Ground-Truth Boxes (Phantom Cases)", value=True)
+        c_chk1, c_chk2 = st.columns(2)
+        show_peak = c_chk1.checkbox("Mark Peak Hotspot", value=True)
+        show_gt = c_chk2.checkbox("Show Reference Boxes", value=True)
 
     # Prepare study image
     try:
@@ -2178,26 +2613,29 @@ def page_inference_workbench():
         st.error(f"Could not prepare input radiograph: {exc}")
         return
 
-    # Run PyTorch forward pass
+    # Run PyTorch inference + Grad-CAM / FCOS Spatial Heatmap
     model: HybridCXRModel = st.session_state["stage2_model"]
-    model.eval()
     img_tensor = torch.from_numpy(np.stack([img_gray, img_gray, img_gray], axis=0)).unsqueeze(0).float()
+    heatmap_cls_idx = CLASSES.index(heatmap_cls)
 
     t0 = time.perf_counter()
-    with torch.no_grad():
-        outputs = model(img_tensor)
-        raw_logits = outputs["global_logits"].squeeze(0).numpy()
-        temps = st.session_state["temperatures"]
-        cal_probs = 1.0 / (1.0 + np.exp(-np.clip(raw_logits / temps, -30, 30)))
-        # Enforce hierarchical display consistency
-        cal_probs[PARENT_OPACITY_IDX] = max(
-            cal_probs[PARENT_OPACITY_IDX],
-            float(np.max(cal_probs[list(CHILD_OPACITY_INDICES)])),
-        )
-        decoded = decode_fcos_boxes(
-            outputs["cls_outs"], outputs["reg_outs"], outputs["ctr_outs"], score_thresh=float(box_thresh)
-        )[0]
-        spatial_map = outputs["spatial_map"][0, CLASSES.index(heatmap_cls)].numpy()
+    outputs, spatial_map = run_inference_with_heatmap(
+        model=model,
+        img_tensor=img_tensor,
+        target_cls_idx=heatmap_cls_idx,
+        method=heatmap_method,
+        target_hw=img_gray.shape[:2],
+    )
+    raw_logits = outputs["global_logits"].squeeze(0).cpu().numpy()
+    temps = st.session_state["temperatures"]
+    cal_probs = 1.0 / (1.0 + np.exp(-np.clip(raw_logits / temps, -30, 30)))
+    cal_probs[PARENT_OPACITY_IDX] = max(
+        cal_probs[PARENT_OPACITY_IDX],
+        float(np.max(cal_probs[list(CHILD_OPACITY_INDICES)])),
+    )
+    decoded = decode_fcos_boxes(
+        outputs["cls_outs"], outputs["reg_outs"], outputs["ctr_outs"], score_thresh=float(box_thresh)
+    )[0]
     latency_ms = (time.perf_counter() - t0) * 1000.0
 
     pred_boxes = decoded[0].numpy().tolist()
@@ -2208,9 +2646,9 @@ def page_inference_workbench():
     display_labels = pred_labels if len(pred_labels) > 0 else (gt_labels if show_gt else [])
     display_scores = pred_scores if len(pred_scores) > 0 else None
     box_caption = (
-        f"FCOS Predicted Boxes ({len(pred_boxes)})"
+        f"FCOS Detections ({len(pred_boxes)})"
         if len(pred_boxes) > 0
-        else ("Reference Anatomy Boxes (Untrained/Below Threshold)" if display_boxes else "No Localized Boxes Above Threshold")
+        else ("Reference Anatomy Boxes" if display_boxes else "No Boxes Above Threshold")
     )
 
     with col_view:
@@ -2221,45 +2659,131 @@ def page_inference_workbench():
             box_scores=display_scores,
             heatmap=spatial_map if heatmap_alpha > 0 else None,
             heatmap_alpha=float(heatmap_alpha),
-            title=f"{box_caption} | Heatmap: {heatmap_cls}",
+            heatmap_cmap=heatmap_cmap,
+            show_peak_marker=show_peak,
+            title=f"{box_caption} | {heatmap_method}: {heatmap_cls}",
         )
         st.pyplot(fig)
-        st.caption(f"Inference Latency: **{latency_ms:.1f} ms** | Metadata: `{study_meta}`")
+        plt.close(fig)
+        py, px = np.unravel_index(int(np.argmax(spatial_map)), spatial_map.shape)
+        peak_zone = describe_anatomical_zone(px / max(spatial_map.shape[1], 1), py / max(spatial_map.shape[0], 1))
+        st.caption(
+            f"Inference + Grad-CAM Latency: **{latency_ms:.1f} ms** | "
+            f"Peak `{heatmap_cls}` Activation Zone: **{peak_zone}** | Metadata: `{study_meta}`"
+        )
 
-    # Structured Clinical Triage Output Table
-    st.markdown("### Calibrated Multi-Label Predictions & Dual-Threshold Triage")
-    thr_df = st.session_state["thresholds_df"]
-    rows = []
-    for c_idx, name in enumerate(CLASSES):
-        p = float(cal_probs[c_idx])
-        if thr_df is not None:
-            triage_t = float(thr_df.loc[c_idx, "Triage Threshold (>=90% Sens)"])
-            diag_t = float(thr_df.loc[c_idx, "Diagnostic Threshold (Youden J)"])
-        else:
-            triage_t, diag_t = 0.30, 0.55
+    # -----------------------------------------------------------------------
+    # Automated Diagnostic Classification & Clinical Suggestions Section
+    # -----------------------------------------------------------------------
+    st.divider()
+    st.subheader("Automated Diagnostic Classification & Clinical Suggestions")
 
-        if p >= diag_t:
-            flag = "DIAGNOSTIC POSITIVE"
-        elif p >= triage_t:
-            flag = "HIGH-SENS TRIAGE FLAG"
-        else:
-            flag = "Below Threshold"
+    diagnosis = classify_and_suggest_diagnosis(
+        cal_probs=cal_probs,
+        thresholds_df=st.session_state["thresholds_df"],
+        pred_boxes=pred_boxes,
+        pred_labels=pred_labels,
+        heatmap=spatial_map,
+        heatmap_cls_idx=heatmap_cls_idx,
+    )
 
-        rows.append({
-            "Pathology": name,
-            "Calibrated Prob": round(p, 4),
-            "Temperature T": round(float(temps[c_idx]), 2),
-            "Triage Thr": round(triage_t, 3),
-            "Diag Thr": round(diag_t, 3),
-            "Clinical Status": flag,
-        })
+    acuity_color = diagnosis["acuity_color"]
+    weight_badge = "Fine-Tuned Stage 2 Weights" if is_trained else "Untrained Baseline Weights"
+    st.markdown(
+        f"""
+        <div class="diag-banner" style="border-left: 6px solid {acuity_color};">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <span style="background:{acuity_color}22; color:{acuity_color}; border:1px solid {acuity_color}88; padding:3px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;">
+              {diagnosis['acuity_level']}
+            </span>
+            <span style="color:#94a3b8; font-size:0.80rem;">
+              Model State: <b>{weight_badge}</b>
+            </span>
+          </div>
+          <h3 style="margin:10px 0 4px 0; color:#f8fafc;">{diagnosis['primary_class']}</h3>
+          <p style="margin:0; color:#cbd5e1; font-size:0.93rem;">{diagnosis['summary_note']}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    res_df = pd.DataFrame(rows).sort_values("Calibrated Prob", ascending=False)
-    st.dataframe(res_df, use_container_width=True, hide_index=True)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Peak Pathology Score", f"{diagnosis['max_prob']:.1%}")
+    k2.metric("Overall Abnormality Prob", f"{diagnosis['any_abnormal_prob']:.1%}")
+    k3.metric("Diagnostic Positives", f"{len(diagnosis['diag_positives'])}")
+    k4.metric("Triage Suspect Flags", f"{len(diagnosis['triage_flags'])}")
+
+    col_diff, col_report = st.columns([1.35, 1.0])
+    with col_diff:
+        st.markdown("##### Differential Diagnosis & Suggested Clinical Workup")
+        for rank, item in enumerate(diagnosis["differentials"], start=1):
+            tier_badge_color = (
+                "#f43f5e" if item["tier"] == "DIAGNOSTIC POSITIVE"
+                else ("#f59e0b" if item["tier"] == "TRIAGE SUSPECT" else "#64748b")
+            )
+            st.markdown(
+                f"""
+                <div class="diff-card" style="border-left: 4px solid {tier_badge_color};">
+                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">
+                    <span style="font-weight:700; font-size:0.98rem; color:#f8fafc;">
+                      #{rank} {item['name']} <span style="color:#94a3b8; font-weight:500;">({item['knowledge']['category']})</span>
+                    </span>
+                    <span style="color:{tier_badge_color}; font-weight:700; font-size:0.86rem;">
+                      {item['prob']:.1%} • {item['tier']}
+                    </span>
+                  </div>
+                  <div style="color:#94a3b8; font-size:0.82rem; margin:4px 0 6px 0;">
+                    <b>Region:</b> {item['zone']} ({item['loc_source']}) &nbsp;|&nbsp;
+                    <b>Thresholds:</b> Triage {item['triage_thr']:.2f} / Diag {item['diag_thr']:.2f}
+                  </div>
+                  <div style="color:#e2e8f0; font-size:0.86rem; margin-bottom:4px;">
+                    <b>Key Differential:</b> {item['knowledge']['differential']}
+                  </div>
+                  <div style="color:#bae6fd; font-size:0.86rem;">
+                    <b>Suggested Next Step:</b> {item['knowledge']['workup']}
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    with col_report:
+        st.markdown("##### Structured Preliminary Impression")
+        st.text_area(
+            "Auto-Generated Decision-Support Summary",
+            value=diagnosis["report_text"],
+            height=295,
+            label_visibility="collapsed",
+        )
+        st.download_button(
+            "Download Preliminary Impression (.txt)",
+            data=diagnosis["report_text"].encode("utf-8"),
+            file_name="cxr_preliminary_impression.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
+        st.caption(
+            "For research & clinical decision-support prototyping only—not cleared for standalone diagnosis."
+        )
+
+    # Full 12-Class Calibrated Probability Breakdown
+    with st.expander("Full 12-Pathology Calibrated Probability Table", expanded=True):
+        rows = []
+        for item in diagnosis["all_findings"]:
+            rows.append({
+                "Pathology": item["name"],
+                "Calibrated Prob": round(item["prob"], 4),
+                "Temperature T": round(float(temps[item["idx"]]), 2),
+                "Triage Thr": round(item["triage_thr"], 3),
+                "Diag Thr": round(item["diag_thr"], 3),
+                "Classification": item["tier"],
+                "Localized Zone": item["zone"],
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 # ---------------------------------------------------------------------------
-# 10. Main Application Entrypoint & Sidebar Navigation
+# 12. Main Application Entrypoint & Sidebar Navigation
 # ---------------------------------------------------------------------------
 def main():
     st.set_page_config(
